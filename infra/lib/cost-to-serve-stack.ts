@@ -49,6 +49,41 @@ export class CostToServeStack extends Stack {
       databaseInput: { name: DATABASE, locationUri: lake.s3UrlForObject('ops/') },
     });
 
+    // ---------- Athena workgroups ----------
+    // Engine v3 is only used once, to create the Iceberg tables with plain DDL.
+    new athena.CfnWorkGroup(this, 'SetupWorkGroup', {
+      name: WG_SETUP,
+      recursiveDeleteOption: true,
+      workGroupConfiguration: {
+        engineVersion: { selectedEngineVersion: 'Athena engine version 3' },
+        resultConfiguration: { outputLocation: results.s3UrlForObject('setup/') },
+        enforceWorkGroupConfiguration: true,
+      },
+    });
+
+    // DuckDB engine (preview). The DPU cap goes in the athena-execution-properties classification.
+    // Results go to managed query results, so no output location is needed.
+    const duckdbWorkGroup = (id: string, name: string, maxDpu: number) => {
+      const wg = new athena.CfnWorkGroup(this, id, {
+        name,
+        recursiveDeleteOption: true,
+        workGroupConfiguration: {
+          engineVersion: { selectedEngineVersion: 'DuckDB' },
+          enforceWorkGroupConfiguration: true,
+          publishCloudWatchMetricsEnabled: true,
+        },
+      });
+      // Raw override so this works even if the L1 typings lag behind the API.
+      wg.addPropertyOverride('WorkGroupConfiguration.EngineConfiguration', {
+        Classifications: [
+          { Name: 'athena-execution-properties', Properties: { 'max-dpu-count': String(maxDpu) } },
+        ],
+      });
+      return wg;
+    };
+    const ingestWg = duckdbWorkGroup('IngestWorkGroup', WG_INGEST, 4);
+    const analyticsWg = duckdbWorkGroup('AnalyticsWorkGroup', WG_ANALYTICS, 40);
+
     // ---------- outputs used by the scripts ----------
     new CfnOutput(this, 'LandingBucket', { value: landing.bucketName });
     new CfnOutput(this, 'LakeBucket', { value: lake.bucketName });
