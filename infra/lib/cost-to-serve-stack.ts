@@ -84,8 +84,99 @@ export class CostToServeStack extends Stack {
     const ingestWg = duckdbWorkGroup('IngestWorkGroup', WG_INGEST, 4);
     const analyticsWg = duckdbWorkGroup('AnalyticsWorkGroup', WG_ANALYTICS, 40);
 
+    // ---------- nightly load ----------
+    // Input: {"day": "2026-12-10", "offsetDays": 0} for a backfill, or the scheduled time with
+    // offsetDays 1 from EventBridge Scheduler. The date is computed once, here, and never again.
+    const dayExpr = "(CAST(substr('{}', 1, 10) AS DATE) - {})";
+    const dayArgs = [sfn.JsonPath.stringAt('$.day'), sfn.JsonPath.stringAt('$.offsetDays')];
+
+    const statements: Array<[string, string]> = [
+      ['DeleteMovements', `DELETE FROM ${DATABASE}.movements WHERE day = ${dayExpr}`],
+      [
+        'InsertMovements',
+        `INSERT INTO ${DATABASE}.movements
+         SELECT CAST(movement_id AS BIGINT), CAST(client_id AS INTEGER), warehouse,
+                upper(activity), CAST(ts AS TIMESTAMP)::DATE, CAST(units AS INTEGER)
+         FROM read_csv('${landing.s3UrlForObject('wms/movements/day=*/*.csv')}',
+                       header = true, all_varchar = true, hive_partitioning = true)
+         WHERE CAST(day AS DATE) = ${dayExpr}`,
+      ],
+      ['DeleteLabor', `DELETE FROM ${DATABASE}.labor WHERE day = ${dayExpr}`],
+      [
+        'InsertLabor',
+        `INSERT INTO ${DATABASE}.labor
+         SELECT warehouse, upper(activity), CAST(day AS DATE),
+                CAST(hours AS DOUBLE), CAST(hourly_cost AS DOUBLE)
+         FROM read_csv('${landing.s3UrlForObject('timeclock/labor/day=*/*.csv')}',
+                       header = true, all_varchar = true, hive_partitioning = true)
+         WHERE CAST(day AS DATE) = ${dayExpr}`,
+      ],
+      ['DeleteDaily', `DELETE FROM ${DATABASE}.daily_activity WHERE day = ${dayExpr}`],
+      [
+        'InsertDaily',
+        `INSERT INTO ${DATABASE}.daily_activity
+         SELECT client_id, warehouse, activity, day, sum(units)
+         FROM ${DATABASE}.movements
+         WHERE day = ${dayExpr}
+         GROUP BY ALL`,
+      ],
+    ];
+
+    // The preview accepts one statement per query, so each one is its own .sync task.
+    const steps = statements.map(([name, sql]) => {
+      const occurrences = sql.split('{}').length - 1;
+      const args = Array.from({ length: occurrences / 2 }).flatMap(() => dayArgs);
+      return new tasks.AthenaStartQueryExecution(this, name, {
+        queryString: sfn.JsonPath.format(sql.replace(/\s+/g, ' '), ...args),
+        workGroup: WG_INGEST,
+        integrationPattern: sfn.IntegrationPattern.RUN_JOB,
+        resultPath: sfn.JsonPath.DISCARD,
+      });
+    });
+    let chain = sfn.Chain.start(steps[0]);
+    for (const step of steps.slice(1)) chain = chain.next(step);
+
+    const loader = new sfn.StateMachine(this, 'NightlyLoad', {
+      definitionBody: sfn.DefinitionBody.fromChainable(chain),
+      timeout: Duration.hours(1),
+    });
+    loader.node.addDependency(ingestWg);
+
+    // The DuckDB engine reads and writes S3 and Glue with the caller's credentials.
+    landing.grantRead(loader);
+    lake.grantReadWrite(loader);
+    loader.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ['glue:GetDatabase', 'glue:GetTable', 'glue:GetTables', 'glue:UpdateTable', 'glue:GetPartitions'],
+        resources: [
+          `arn:aws:glue:${this.region}:${this.account}:catalog`,
+          `arn:aws:glue:${this.region}:${this.account}:database/${DATABASE}`,
+          `arn:aws:glue:${this.region}:${this.account}:table/${DATABASE}/*`,
+        ],
+      }),
+    );
+
+    // 02:30 in Montevideo is 05:30 UTC, so scheduled date minus one day is yesterday, local time.
+    // Created disabled: enable it after the backfill.
+    const schedulerRole = new iam.Role(this, 'SchedulerRole', {
+      assumedBy: new iam.ServicePrincipal('scheduler.amazonaws.com'),
+    });
+    loader.grantStartExecution(schedulerRole);
+    new scheduler.CfnSchedule(this, 'NightlySchedule', {
+      scheduleExpression: 'cron(30 2 * * ? *)',
+      scheduleExpressionTimezone: 'America/Montevideo',
+      flexibleTimeWindow: { mode: 'OFF' },
+      state: 'DISABLED',
+      target: {
+        arn: loader.stateMachineArn,
+        roleArn: schedulerRole.roleArn,
+        input: JSON.stringify({ day: '<aws.scheduler.scheduled-time>', offsetDays: 1 }),
+      },
+    });
+
     // ---------- outputs used by the scripts ----------
     new CfnOutput(this, 'LandingBucket', { value: landing.bucketName });
     new CfnOutput(this, 'LakeBucket', { value: lake.bucketName });
+    new CfnOutput(this, 'LoaderStateMachineArn', { value: loader.stateMachineArn });
   }
 }
