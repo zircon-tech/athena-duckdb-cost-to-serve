@@ -17,12 +17,12 @@ import duckdb
 
 ACTIVITIES = {
     # activity: (share of movements, base rate USD per unit, units handled per labor hour)
-    "PICKING": (0.50, 0.180, 95),
-    "PACKING": (0.12, 0.150, 110),
-    "SHIPPING": (0.12, 0.110, 160),
-    "RECEIVING": (0.12, 0.120, 140),
-    "STORAGE": (0.10, 0.045, 400),
-    "VAS": (0.04, 0.550, 30),
+    "PICKING": (0.50, 0.120, 95),
+    "PACKING": (0.12, 0.105, 110),
+    "SHIPPING": (0.12, 0.072, 160),
+    "RECEIVING": (0.12, 0.082, 140),
+    "STORAGE": (0.10, 0.029, 400),
+    "VAS": (0.04, 0.380, 30),
 }
 WAREHOUSES = ["SCL1", "SCL2", "MVD1"]
 N_CLIENTS = 62
@@ -100,7 +100,7 @@ def main():
             COPY (
               SELECT warehouse, activity,  -- the day lives in the path (hive partition)
                      round(sum(units) / (CASE activity {productivity} END) * (1.10 + random() * 0.10), 2) AS hours,
-                     7.5 AS hourly_cost
+                     9.0 AS hourly_cost
               FROM m GROUP BY warehouse, activity
             ) TO '{lab_dir}/part-0.csv' (HEADER)
         """)
