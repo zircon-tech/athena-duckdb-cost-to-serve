@@ -174,6 +174,54 @@ export class CostToServeStack extends Stack {
       },
     });
 
+    // ---------- DPU meter and alarm ----------
+    // DuckDB workgroups don't publish DPU usage to CloudWatch, and BytesScannedCutoffPerQuery is
+    // not enforced. A small Lambda reads DpuConsumedInMillis per query and publishes DPU-hours.
+    const meter = new lambda.Function(this, 'DpuMeter', {
+      runtime: lambda.Runtime.PYTHON_3_12,
+      handler: 'handler.handler',
+      code: lambda.Code.fromAsset(path.join(__dirname, '..', '..', 'lambda', 'dpu_meter')),
+      timeout: Duration.minutes(5),
+      environment: { WORKGROUPS: `${WG_INGEST},${WG_ANALYTICS}`, NAMESPACE: 'CostToServe/Athena' },
+    });
+    meter.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ['athena:ListQueryExecutions', 'athena:GetQueryExecution'],
+        resources: [ingestWg, analyticsWg].map(
+          (wg) => `arn:aws:athena:${this.region}:${this.account}:workgroup/${wg.name}`,
+        ),
+      }),
+    );
+    meter.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ['cloudwatch:PutMetricData'],
+        resources: ['*'],
+        conditions: { StringEquals: { 'cloudwatch:namespace': 'CostToServe/Athena' } },
+      }),
+    );
+    new events.Rule(this, 'DpuMeterEvery15Min', {
+      schedule: events.Schedule.rate(Duration.minutes(15)),
+      targets: [new targets.LambdaFunction(meter)],
+    });
+
+    const topic = new sns.Topic(this, 'Alerts');
+    if (alertEmail) topic.addSubscription(new subs.EmailSubscription(alertEmail));
+
+    const alarm = new cloudwatch.Alarm(this, 'AnalyticsDpuAlarm', {
+      alarmDescription: `wg-analytics used more than ${dailyDpuHoursAlarm} DPU-hours in a day`,
+      metric: new cloudwatch.Metric({
+        namespace: 'CostToServe/Athena',
+        metricName: 'DpuHours',
+        dimensionsMap: { WorkGroup: WG_ANALYTICS },
+        statistic: 'Sum',
+        period: Duration.days(1),
+      }),
+      threshold: dailyDpuHoursAlarm,
+      evaluationPeriods: 1,
+      treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+    });
+    alarm.addAlarmAction(new cwActions.SnsAction(topic));
+
     // ---------- outputs used by the scripts ----------
     new CfnOutput(this, 'LandingBucket', { value: landing.bucketName });
     new CfnOutput(this, 'LakeBucket', { value: lake.bucketName });
