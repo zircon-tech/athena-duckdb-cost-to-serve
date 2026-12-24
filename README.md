@@ -1,7 +1,5 @@
 # Cost-to-serve for a 3PL on Athena powered by DuckDB
 
-Companion code for the blog post *¿Qué cliente te hace perder plata? Cost-to-serve en un 3PL con Athena y DuckDB*.
-
 Most third-party logistics operators spread labor cost across customers in proportion to revenue, which gives every customer the same margin. This project computes margin per customer with labor allocated by activity instead, using the WMS movements, the time clock hours and a rate card whose prices change on effective dates. The rate lookup is a single `ASOF JOIN`, which is why it runs on [Amazon Athena powered by DuckDB](https://aws.amazon.com/about-aws/whats-new/2026/12/amazon-athena-now-powered-by-duckdb/).
 
 The data is synthetic. The generator plants a story (a group of e-commerce customers with single-unit orders and a discounted picking rate), so the results are illustrative and will differ from the numbers in the post.
